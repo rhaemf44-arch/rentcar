@@ -3950,11 +3950,17 @@ function reservationPickupBeforeToday(r,today=todayStr()){
   const day=scheduleDateKey(r.start).slice(0,10);
   return !!day&&day<today;
 }
-function reservationManagementRecord(r,today=todayStr()){
-  return !r.deletedAt&&!reservationPickupBeforeToday(r,today);
+function reservationEndedBeforeDay(r,today){
+  const endDay=scheduleDateKey(r.end).slice(0,10);
+  if(endDay)return endDay<today;
+  // A completed record may have only a pickup date. Keep undated open rentals available for review.
+  return r.status==='done'&&reservationPickupBeforeToday(r,today);
+}
+function managementReservations(today=todayStr()){
+  return data.filter(r=>!r.deletedAt&&!reservationEndedBeforeDay(r,today));
 }
 function pastReservationForDisplay(r,today=todayStr(),now=scheduleNow()){
-  return !r.deletedAt&&(reservationPickupBeforeToday(r,today)||pastReservation(r,today,now));
+  return !r.deletedAt&&(reservationPickupBeforeToday(r,today)||reservationEndedBeforeDay(r,today)||pastReservation(r,today,now));
 }
 function renderPast(){
   const el=document.getElementById('past-list');if(!el)return;
@@ -4211,8 +4217,8 @@ function dashboardDayOffset(day,offset){const d=new Date(day+'T12:00:00+09:00');
 function dashboardRange(){const t=todayStr();if(['upcoming','all'].includes(dashboardPeriod))return null;if(dashboardPeriod==='tomorrow'){const d=dashboardDayOffset(t,1);return[d,d]}if(dashboardPeriod==='week'){const weekday=new Date(t+'T12:00:00+09:00').getUTCDay();return[dashboardDayOffset(t,-((weekday+6)%7)),dashboardDayOffset(t,6-((weekday+6)%7))]}return[t,t]}
 // A period shows dispatch/return events in that period, not every rental overlapping it.
 // Use the same event for filtering, ordering and mobile date headings.
-function reservationListEvent(r,range=dashboardRange(),metric=dashboardMetric){
-  const start=String(r.start||''),end=String(r.end||'');
+function reservationListEvent(r,range=dashboardRange(),metric=dashboardMetric,today=todayStr()){
+  const start=scheduleDateKey(r.start),end=scheduleDateKey(r.end);
   if(metric==='pickup')return{type:'pickup',time:start};
   if(metric==='return')return{type:'return',time:end};
   if(metric==='all'&&range){
@@ -4221,7 +4227,8 @@ function reservationListEvent(r,range=dashboardRange(),metric=dashboardMetric){
     if(within(end))return{type:'return',time:end};
     return null;
   }
-  return r.status==='active'&&end?{type:'return',time:end}:{type:'pickup',time:start};
+  if((r.status==='active'&&end)||(metric!=='all'&&start&&start.slice(0,10)<today))return{type:'return',time:end};
+  return{type:'pickup',time:start};
 }
 function dashboardOpenRecord(r){return r.status!=='cancelled'&&r.status!=='done'}
 function dashboardUpcomingRecord(r,today=todayStr()){
@@ -4241,9 +4248,9 @@ function dashboardAttentionReasons(r){
 function setDashboardPeriod(value){dashboardPeriod=['upcoming','today','tomorrow','week','all'].includes(value)?value:'upcoming';dashboardMetric='all';updateDashboardStats();renderReservationList()}
 function setDashboardMetric(value){dashboardMetric=dashboardMetric===value?'all':value;dashboardPeriod=dashboardMetric==='all'?'upcoming':['pickup','return'].includes(dashboardMetric)?'today':'all';go2('reservations')}
 function resetDashboardFilters(){dashboardPeriod='upcoming';dashboardMetric='all';document.getElementById('search').value='';render()}
-function dashboardMetricMatch(r){
-  if(dashboardMetric==='pickup')return r.status!=='cancelled'&&String(r.start||'').slice(0,10)===todayStr();
-  if(dashboardMetric==='return')return r.status!=='cancelled'&&String(r.end||'').slice(0,10)===todayStr();
+function dashboardMetricMatch(r,today=todayStr()){
+  if(dashboardMetric==='pickup')return r.status!=='cancelled'&&scheduleDateKey(r.start).slice(0,10)===today;
+  if(dashboardMetric==='return')return r.status!=='cancelled'&&scheduleDateKey(r.end).slice(0,10)===today;
   if(dashboardMetric==='active')return r.status==='active'&&dashboardUpcomingRecord(r);
   if(dashboardMetric==='unpaid')return r.status!=='cancelled'&&reservationBalance(r)>0;
   if(dashboardMetric==='unassigned')return dashboardUpcomingRecord(r)&&!reservationVehicleId(r);
@@ -4256,15 +4263,18 @@ function renderDashboard(){
 }
 function reservationListRows(){
   const q=(document.getElementById('search').value||'').trim().toLowerCase(),range=dashboardRange(),today=todayStr();
-  let rows=data.filter(r=>{
-    if(r.deletedAt)return false;
-    if(dashboardMetric==='all'&&!reservationManagementRecord(r,today))return false;
-    if(!dashboardMetricMatch(r))return false;
+  const rows=managementReservations(today).filter(r=>{
+    if(dashboardMetric==='all'&&reservationPickupBeforeToday(r,today))return false;
+    if(!dashboardMetricMatch(r,today))return false;
     if(dashboardMetric==='all'&&dashboardPeriod==='upcoming'&&!dashboardUpcomingRecord(r,today))return false;
-    if(dashboardMetric==='all'&&range&&(r.status==='cancelled'||!reservationListEvent(r,range)))return false;
+    if(dashboardMetric==='all'&&range&&(r.status==='cancelled'||!reservationListEvent(r,range,dashboardMetric,today)))return false;
     if(q&&![reservationCustomerName(r),r.car,r.phone,r.pickup,r.ret,r.memo,isDriverReservation(r)?'운행기사':''].join(' ').toLowerCase().includes(q))return false;return true;
   });
-  const eventTime=r=>reservationListEvent(r,range)?.time||'';
+  const eventTime=r=>{
+    const event=reservationListEvent(r,range,dashboardMetric,today);
+    if(!event)return '';
+    return event.time||String((event.type==='return'?r.end:r.start)||'');
+  };
   rows.sort((a,b)=>eventTime(a).localeCompare(eventTime(b))||reservationCustomerName(a).localeCompare(reservationCustomerName(b)));
   return rows;
 }
@@ -4278,13 +4288,14 @@ function renderReservationList(){
   paintReservationList(rows);
 }
 function updateDashboardStats(){
-  const live=data.filter(r=>r.status!=='cancelled'),t=todayStr(),open=live.filter(r=>dashboardUpcomingRecord(r,t)),unpaid=live.filter(r=>reservationBalance(r)>0),unknown=open.filter(r=>(!r.bookingId||reservationChargeRecord(r))&&reservationBalance(r)===null).length;
-  const counts={'s-today':live.filter(r=>String(r.start||'').slice(0,10)===t).length,'s-return':live.filter(r=>String(r.end||'').slice(0,10)===t).length,'s-active':open.filter(r=>r.status==='active').length,'s-unassigned':open.filter(r=>!reservationVehicleId(r)).length,'s-flag':live.filter(r=>dashboardAttentionReasons(r).length>0).length};
+  const t=todayStr(),live=managementReservations(t).filter(r=>r.status!=='cancelled');
+  const open=live.filter(r=>dashboardUpcomingRecord(r,t)),unpaid=live.filter(r=>reservationBalance(r)>0),unknown=open.filter(r=>(!r.bookingId||reservationChargeRecord(r))&&reservationBalance(r)===null).length;
+  const counts={'s-today':live.filter(r=>scheduleDateKey(r.start).slice(0,10)===t).length,'s-return':live.filter(r=>scheduleDateKey(r.end).slice(0,10)===t).length,'s-active':open.filter(r=>r.status==='active').length,'s-unassigned':open.filter(r=>!reservationVehicleId(r)).length,'s-flag':live.filter(r=>dashboardAttentionReasons(r).length>0).length};
   Object.entries(counts).forEach(([id,n])=>{document.getElementById(id).innerHTML=n.toLocaleString()+'<small>'+ (id==='s-active'?'대':'건')+'</small>'});
   document.getElementById('s-unpaid').innerHTML=unpaid.reduce((sum,r)=>sum+reservationBalance(r),0).toLocaleString('ko-KR')+'<small>원</small>';
   document.getElementById('s-unpaid-count').textContent=unpaid.length+'건 미수'+(unknown?' · '+unknown+'건 금액 미확인':'');
   document.querySelectorAll('[data-metric]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.metric===dashboardMetric)));
-  document.getElementById('nav-res').textContent=data.filter(r=>reservationManagementRecord(r,t)&&dashboardUpcomingRecord(r,t)).length;
+  document.getElementById('nav-res').textContent=open.filter(r=>!reservationPickupBeforeToday(r,t)).length;
   document.getElementById('nav-past').textContent=data.filter(r=>pastReservationForDisplay(r,t)).length;
   document.getElementById('nav-vehicles').textContent=Object.keys(PLATE_MAP).length;
   const deleted=typeof getDeletedReservations==='function'?getDeletedReservations():[];document.getElementById('nav-trash').textContent=deleted.length;
@@ -5316,8 +5327,8 @@ function renderToday(){
   el.querySelector('.m-date-prev').disabled=t==='0001-01-01';
   el.querySelector('.m-date-next').disabled=t==='9999-12-31';
   if(document.getElementById('view-today').classList.contains('on'))document.getElementById('page-title').textContent=isToday?'오늘 업무':'날짜별 업무';
-  const live=data.filter(r=>!r.deletedAt&&r.status!=='cancelled');
-  const active=live.filter(r=>r.status==='active').length,attention=live.filter(r=>dashboardAttentionReasons(r).length>0).length;
+  const live=managementReservations(today).filter(r=>r.status!=='cancelled');
+  const active=live.filter(r=>r.status==='active'&&dashboardUpcomingRecord(r,today)).length,attention=live.filter(r=>dashboardAttentionReasons(r).length>0).length;
   const type=mTodayLane,rows=type==='return'?g.returns:g.pickup;
   const next=isToday?rows.find(r=>{const x=tvTaskTiming(r,type,now);return x.valid&&!x.done&&!x.late}):null;
   const tomorrow=dashboardDayOffset(today,1),tg=tvBoardGroups(data,now,tomorrow),due=data.filter(r=>dispatchNoticeDue(r,now)).length;
@@ -5341,19 +5352,22 @@ function openMobileNoticeList(){dispatchNoticeOnly=true;schedTab='all';document.
 /* 예약 행 목록 */
 function mobileReservationRows(rows){
   if(!rows.length)return '<div class="m-empty">선택한 조건에 해당하는 예약이 없습니다<small>기간이나 필터를 바꿔 확인하세요</small></div>';
-  const byEnd=r=>reservationListEvent(r)?.type==='return';
   const groups=[];let cur=null;
-  rows.forEach(r=>{const day=String((byEnd(r)?r.end:r.start)||'').slice(0,10);if(!cur||cur.day!==day){cur={day,rows:[]};groups.push(cur)}cur.rows.push(r)});
+  rows.forEach(r=>{
+    const event=reservationListEvent(r),day=(event?.time||'').slice(0,10);
+    if(!cur||cur.day!==day){cur={day,rows:[]};groups.push(cur)}
+    cur.rows.push({r,event});
+  });
   const t=todayStr();
-  return groups.map(g=>`<div class="m-day${g.day===t?' today':''}"><b>${esc(mDayLabel(g.day))}</b><span>${g.rows.length}건</span></div><div class="m-rows">${g.rows.map(r=>{
-    const end=byEnd(r),v=tvVehicleDisplay(r),[st,cls]=mStatus(r),[money,mcls]=mMoney(r);
-    const when=String((end?r.end:r.start)||'').slice(11,16)||'--:--';
+  return groups.map(g=>`<div class="m-day${g.day===t?' today':''}"><b>${esc(mDayLabel(g.day))}</b><span>${g.rows.length}건</span></div><div class="m-rows">${g.rows.map(({r,event})=>{
+    const end=event?.type==='return',v=tvVehicleDisplay(r),[st,cls]=mStatus(r),[money,mcls]=mMoney(r);
+    const when=(event?.time||'').slice(11,16)||'--:--';
     const meta=[reservationCustomerName(r),end?'반납 '+when:(r.end?'~'+fmtShort(r.end):''),end?(r.ret||r.pickup||''):(r.pickup||'')].filter(Boolean).join(' · ');
     return `<button class="m-row" onclick="openMobileSheet(${uiArg(r.id)})"><span class="m-row-car"><time>${esc(when)}</time><span>${esc(v.name||'차량 미정')}</span><b class="${v.plate?'':'m-unassigned'}">${esc(v.plate||'미배정')}</b></span><span class="m-st ${cls}">${esc(st)}</span><span class="m-row-meta">${driverBadge(r)} ${esc(meta)}</span><span class="m-row-money ${mcls}">${esc(money)}</span></button>`;
   }).join('')}</div>`).join('');
 }
 function updateMobileMetricChips(){
-  const live=data.filter(r=>r.status!=='cancelled');
+  const live=managementReservations().filter(r=>r.status!=='cancelled');
   const n={unpaid:live.filter(r=>reservationBalance(r)>0).length,unassigned:live.filter(r=>dashboardUpcomingRecord(r)&&!reservationVehicleId(r)).length,attention:live.filter(r=>dashboardAttentionReasons(r).length>0).length};
   Object.entries(n).forEach(([k,v])=>{const b=document.getElementById('m-chip-'+k);if(b)b.textContent=v||''});
 }

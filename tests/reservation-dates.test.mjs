@@ -13,6 +13,7 @@ const code = [
   section('function dashboardDayOffset(', 'function renderDashboard('),
   section('function reservationListRows(', 'function renderReservationList('),
   section('function updateDashboardStats(', 'function render(){'),
+  section('function updateMobileMetricChips(', '/* 예약 상세 시트 */'),
   section("let _lastClockMinute=", 'function paintHeaderClock('),
 ].join('\n');
 
@@ -193,4 +194,65 @@ test('foreground restoration and midnight refresh date filters without reloading
   ctx.document.hidden = false; listeners.pageshow();
   assert.equal(ctx.todayStr(), '2026-11-17');
   assert.equal(ctx.renders, 3);
+});
+
+test('past returns are excluded from every management filter and unpaid totals but stay in history', () => {
+  const {ctx, elements} = setup('2026-12-08T15:45:00+09:00');
+  ctx.data = [
+    {...row('summer', '2026-07-30T07:00', '2026-08-01T20:00', 'done'), balance:230000},
+    {...row('older-active', '2026-12-01T08:00', '2026/12/7 22:00', 'active'), balance:120000},
+    {...row('no-return-completed', '2026-12-01T09:00', '', 'done'), balance:50000},
+    {...row('old-return-only', '', '2026-12-07'), balance:60000},
+    {...row('returned-today', '2026-12-02T09:00', '2026-12-07T16:00:00Z', 'done'), balance:70000},
+    {...row('in-progress', '2026-12-06T09:00', '2026-12-09T20:00', 'active'), balance:90000},
+    {...row('return-pending', '2026-12-07T09:00', '2026-12-10T20:00'), balance:30000},
+    {...row('cancelled', '2026-12-08T10:00', '2026-12-09T20:00', 'cancelled'), balance:50000},
+    {...row('deleted', '2026-12-08T09:00', '2026-12-08T20:00'), deletedAt:'2026-12-08', balance:80000},
+  ];
+  const before = JSON.stringify(ctx.data);
+  const historical = ['summer','older-active','no-return-completed','old-return-only'];
+  for (const metric of ['all','pickup','return','active','unpaid','unassigned','attention']) {
+    ctx.dashboardMetric = metric;
+    ctx.dashboardPeriod = 'all';
+    assert.ok(ids(ctx).every(id => !historical.includes(id)), metric);
+  }
+  assert.ok(historical.every(id => ctx.pastReservationForDisplay(ctx.data.find(r => r.id === id))));
+  ctx.dashboardMetric = 'unpaid';
+  assert.deepEqual(ids(ctx), ['returned-today','in-progress','return-pending']);
+  assert.deepEqual({...ctx.reservationListEvent(ctx.data.find(r => r.id === 'return-pending'))},
+    {type:'return', time:'2026-12-10T20:00'});
+  ctx.updateDashboardStats();
+  ctx.updateMobileMetricChips();
+  assert.equal(elements.get('s-unpaid').innerHTML, '190,000<small>원</small>');
+  assert.equal(elements.get('s-unpaid-count').textContent, '3건 미수');
+  assert.equal(elements.get('m-chip-unpaid').textContent, 3);
+  assert.equal(elements.get('s-return').innerHTML, '1<small>건</small>');
+  ctx.dashboardMetric = 'return';
+  assert.deepEqual(ids(ctx), ['returned-today']);
+  ctx.dashboardMetric = 'active';
+  assert.deepEqual(ids(ctx), ['in-progress']);
+  ctx.document.getElementById('search').value = 'summer';
+  ctx.dashboardMetric = 'unpaid';
+  assert.deepEqual(ids(ctx), []);
+  assert.equal(JSON.stringify(ctx.data), before);
+});
+
+test('unpaid cards, amount and mobile count expire at Korean midnight, including date-only returns', () => {
+  const {ctx, setTime, elements} = setup('2026-12-08T23:59:00+09:00');
+  ctx.dashboardPeriod = 'all';
+  ctx.dashboardMetric = 'unpaid';
+  ctx.data = [
+    {...row('last-minute', '2026-12-07T08:00', '2026-12-08T14:59:00Z'), balance:10000},
+    {...row('midnight', '2026-12-07T08:00', '2026-12-08T15:00:00Z'), balance:20000},
+    {...row('date-only', '2026-12-07T08:00', '2026-12-08', 'done'), balance:30000},
+  ];
+  assert.deepEqual(ids(ctx), ['date-only','last-minute','midnight']);
+  ctx.updateDashboardStats();
+  assert.equal(elements.get('s-unpaid').innerHTML, '60,000<small>원</small>');
+  setTime('2026-12-09T00:00:00+09:00');
+  assert.deepEqual(ids(ctx), ['midnight']);
+  ctx.updateDashboardStats();
+  ctx.updateMobileMetricChips();
+  assert.equal(elements.get('s-unpaid').innerHTML, '20,000<small>원</small>');
+  assert.equal(elements.get('m-chip-unpaid').textContent, 1);
 });
