@@ -1,12 +1,16 @@
 // The staff customer SMS sender is separate. This relay accepts only a website
-// booking alert attested by the other project's active private delivery claim.
+// booking or inquiry alert attested by the corresponding private delivery claim.
 import { Buffer } from "node:buffer";
 
 const CALLBACK = "https://omhcaozfzliigqctedus.supabase.co/functions/v1/send-reservation-sms/verify-ppurio";
 const PROVIDER = "https://message.ppurio.com/v1/";
 const TABLE = "ppurio_admin_reservation_delivery";
-const SUBJECT = "경일렌트카 예약접수";
-const HEADING = "[경일렌트카 홈페이지 예약접수]\n";
+const BOOKING_SUBJECT = "경일렌트카 예약접수";
+const headings = new Map([
+  [BOOKING_SUBJECT, "[경일렌트카 홈페이지 예약접수]\n"],
+  ["경일렌트카 픽업 예약문의", "[경일렌트카 픽업 예약문의]\n"],
+  ["경일렌트카 사고수리문의", "[경일렌트카 사고수리문의]\n"],
+]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PHONE = /^01[016789]\d{7,8}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -44,8 +48,8 @@ function validInput(input: Input) {
   return input && typeof input==="object" && Object.keys(input).sort().join(",")==="recipients,reservationId,subject,text"
     && typeof input.reservationId==="string" && UUID.test(input.reservationId)
     && Array.isArray(input.recipients) && input.recipients.length===3 && new Set(input.recipients).size===3
-    && input.recipients.every(n=>typeof n==="string" && PHONE.test(n)) && input.subject===SUBJECT
-    && typeof input.text==="string" && input.text.startsWith(HEADING) && encoder.encode(input.text).length<=2000;
+    && input.recipients.every(n=>typeof n==="string" && PHONE.test(n)) && headings.has(input.subject)
+    && typeof input.text==="string" && input.text.startsWith(headings.get(input.subject)!) && encoder.encode(input.text).length<=2000;
 }
 type Runtime = {getEnv:typeof envGetter, fetcher:typeof fetch, createClient:typeof proxyClient, now:()=>number};
 export function makeHandler({getEnv=envGetter,fetcher=fetch,createClient=proxyClient,now=Date.now}:Partial<Runtime>={}) {
@@ -59,7 +63,7 @@ export function makeHandler({getEnv=envGetter,fetcher=fetch,createClient=proxyCl
   };
   return async function handle(req: Request):Promise<Response> {
     const path=new URL(req.url).pathname, conf=config();
-    if(req.method==="GET" && path.endsWith("/health")) return reply(conf?200:503,{ok:!!conf,service:"ppurio-admin-reservation-sms",revision:"2026-11-09-v1"});
+    if(req.method==="GET" && path.endsWith("/health")) return reply(conf?200:503,{ok:!!conf,service:"ppurio-admin-reservation-sms",revision:"2026-12-08-inquiries-v1"});
     if(!path.endsWith("/ppurio-admin-reservation-sms") || req.method!=="POST")return reply(405,{error:"method_not_allowed"});
     if(!conf)return reply(503,{error:"configuration_unavailable"});
     const signature=req.headers.get("x-ky-signature") || "", timestamp=req.headers.get("x-ky-timestamp") || "";
@@ -77,7 +81,8 @@ export function makeHandler({getEnv=envGetter,fetcher=fetch,createClient=proxyCl
     // The callback verifies the MAC using the reservation's active claim token.
     // Never follow redirects or send the text, phone numbers, or a service key.
     try {
-      const check=await fetcher(CALLBACK,{method:"POST",redirect:"error",signal:AbortSignal.timeout(5000),
+      const callback = input.subject === BOOKING_SUBJECT ? CALLBACK : CALLBACK + "-inquiry";
+      const check=await fetcher(callback,{method:"POST",redirect:"error",signal:AbortSignal.timeout(5000),
         headers:{"Content-Type":"application/json"},body:JSON.stringify({reservationId,timestamp,digest:bodyHash,signature})});
       if(!check.ok)return reply(check.status===401||check.status===403?401:503,{error:"verification_failed"});
       if((await check.json())?.verified!==true)return reply(401,{error:"unauthorized"});
@@ -127,7 +132,7 @@ export function makeHandler({getEnv=envGetter,fetcher=fetch,createClient=proxyCl
       const token=(await auth.json())?.token; if(typeof token!=="string" || !token)throw Error("auth");
       submitting=true;
       const result=await api("message","Bearer "+token,{account:conf.account,from:conf.from,messageType:"LMS",
-        subject:SUBJECT,content:input.text,duplicateFlag:"N",targetCount:3,targets:input.recipients.map(to=>({to})),refKey:reservationId.replaceAll("-","")});
+        subject:input.subject,content:input.text,duplicateFlag:"N",targetCount:3,targets:input.recipients.map(to=>({to})),refKey:reservationId.replaceAll("-","")});
       const data=await result.json();
       if(result.ok && typeof data?.messageKey==="string" && data.messageKey.length>0 && data.messageKey.length<=128 && (data.code==null || String(data.code)==="1000")){
         // A confirmed provider receipt is final even if the DB acknowledgement
